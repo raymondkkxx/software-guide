@@ -7,10 +7,35 @@ chcp 65001 >nul 2>&1
 set "DEFAULT_BAIDU_ROOT=D:\.git-repos"
 set "BAIDU_REMOTE_NAME=baidu"
 
-:: 1. Resolve Default Path and Project Name (Two levels up from script, matching git-push.bat)
-for %%I in ("%~dp0..\..") do (
-    set "DEFAULT_DIR=%%~fI"
-    set "DEFAULT_PROJ=%%~nxI"
+:: 1. Resolve Default Path and Project Name
+:: Handles:
+::   <proj>\.git-command\git-push-baidu.bat             -> <proj> (1 level up)
+::   <proj>\.git-command\<sub>\git-push-baidu.bat       -> <proj> (2 levels up)
+::   <proj>\git-push-baidu.bat (if .git-command exists) -> <proj>
+::   Fallback (matching git-push.bat)                   -> 2 levels up
+for %%I in ("%~dp0.") do set "SCRIPT_DIR_NAME=%%~nxI"
+for %%I in ("%~dp0..") do set "PARENT1_NAME=%%~nxI"
+
+if /i "!SCRIPT_DIR_NAME!"==".git-command" (
+    for %%I in ("%~dp0..") do (
+        set "DEFAULT_DIR=%%~fI"
+        set "DEFAULT_PROJ=%%~nxI"
+    )
+) else if /i "!PARENT1_NAME!"==".git-command" (
+    for %%I in ("%~dp0..\..") do (
+        set "DEFAULT_DIR=%%~fI"
+        set "DEFAULT_PROJ=%%~nxI"
+    )
+) else if exist "%~dp0.git-command" (
+    for %%I in ("%~dp0.") do (
+        set "DEFAULT_DIR=%%~fI"
+        set "DEFAULT_PROJ=%%~nxI"
+    )
+) else (
+    for %%I in ("%~dp0..\..") do (
+        set "DEFAULT_DIR=%%~fI"
+        set "DEFAULT_PROJ=%%~nxI"
+    )
 )
 
 echo ======================================================
@@ -24,6 +49,7 @@ if errorlevel 1 goto :ERR_NO_GIT
 
 :: 3. Workspace Configuration
 echo [1/6] Workspace Configuration
+echo Script Location   : %~dp0
 echo Default Directory : !DEFAULT_DIR!
 set "TARGET_DIR="
 set /p "TARGET_DIR=Enter base directory path [Press ENTER for default]: "
@@ -50,24 +76,73 @@ if /i "!CUR_FOLDER!"=="!TARGET_PROJ!" set "FULL_PATH=!TARGET_DIR!"
 if exist "!TARGET_DIR!\.git" set "FULL_PATH=!TARGET_DIR!"
 
 :PATH_OK
+if "!FULL_PATH:~-1!"=="\" if not "!FULL_PATH:~1!"==":\" set "FULL_PATH=!FULL_PATH:~0,-1!"
 if not exist "!FULL_PATH!" goto :ERR_NO_DIR
 
 cd /d "!FULL_PATH!" 2>nul
 if errorlevel 1 goto :ERR_ACCESS_DIR
 
-:: Verify Git Workspace (Optionally initialize if not yet a Git repo)
-git rev-parse --is-inside-work-tree >nul 2>&1
-if not errorlevel 1 goto :GIT_OK
+:: Normalize FULL_PATH to exact canonical path
+for %%F in (".") do set "FULL_PATH=%%~fF"
+if "!FULL_PATH:~-1!"=="\" if not "!FULL_PATH:~1!"==":\" set "FULL_PATH=!FULL_PATH:~0,-1!"
+
+:: Verify .git exists DIRECTLY in FULL_PATH (prevents silently using a parent repo!)
+if exist "!FULL_PATH!\.git" goto :CHECK_LOCAL_VALID
+
+:: Refuse accidentally initializing a bare drive root like C:\
+if "!FULL_PATH:~1!"==":\" goto :ERR_DRIVE_ROOT
+
+:: Check whether an ancestor folder already contains a .git repo
+set "PARENT_TOP="
+for /f "delims=" %%T in ('git rev-parse --show-toplevel 2^>nul') do set "PARENT_TOP=%%T"
+
+if not "!PARENT_TOP!"=="" (
+    set "PARENT_TOP_WIN=!PARENT_TOP:/=\!"
+    echo.
+    echo [WARNING] No .git found directly in:
+    echo             !FULL_PATH!
+    echo           An ancestor folder IS already a Git repo:
+    echo             !PARENT_TOP_WIN!
+    echo.
+    echo   [I] Initialize an independent .git HERE in this folder ^(Recommended^)
+    echo   [P] Use the parent Git repo above
+    echo   [Q] Quit
+    set "REPO_CHOICE=I"
+    set /p "REPO_CHOICE=Choose [I/P/Q] [Default: I]: "
+    if /i "!REPO_CHOICE!"=="Q" goto :ERR_USER_CANCEL
+    if /i "!REPO_CHOICE!"=="P" (
+        cd /d "!PARENT_TOP_WIN!" 2>nul
+        if errorlevel 1 goto :ERR_ACCESS_DIR
+        for %%T in (".") do (
+            set "FULL_PATH=%%~fT"
+            set "TARGET_PROJ=%%~nxT"
+        )
+        echo   [INFO] Switched to parent repo: !FULL_PATH!
+        goto :CHECK_LOCAL_VALID
+    )
+    goto :DO_LOCAL_INIT
+)
 
 echo.
-echo [INFO] This folder is not a Git repository yet: !FULL_PATH!
-set "INIT_LOCAL=N"
-set /p "INIT_LOCAL=Initialize it with 'git init -b main'? [Y/N] [Default: N]: "
-if /i not "!INIT_LOCAL!"=="Y" goto :ERR_NOT_GIT
-git init -b main
-if errorlevel 1 goto :ERR_INIT_FAIL
+echo [INFO] No .git folder found in: !FULL_PATH!
+set "INIT_LOCAL=Y"
+set /p "INIT_LOCAL=Initialize Git repository here with 'git init -b main'? [Y/N] [Default: Y]: "
+if /i "!INIT_LOCAL!"=="N" goto :ERR_NOT_GIT
 
-:GIT_OK
+:DO_LOCAL_INIT
+git init -b main
+if errorlevel 1 (
+    git init
+    if errorlevel 1 goto :ERR_INIT_FAIL
+    git symbolic-ref HEAD refs/heads/main >nul 2>&1
+)
+if not exist "!FULL_PATH!\.git" goto :ERR_INIT_FAIL
+echo   [OK] Created .git folder at: !FULL_PATH!\.git ^(Hidden on Windows^)
+
+:CHECK_LOCAL_VALID
+git rev-parse --is-inside-work-tree >nul 2>&1
+if errorlevel 1 goto :ERR_NOT_GIT
+
 git config core.quotepath false
 
 :: Read existing remotes and upstream tracking info (Read-only for origin)
@@ -80,6 +155,7 @@ for /f "delims=" %%T in ('git rev-parse --abbrev-ref --symbolic-full-name "@{u}"
 
 echo.
 echo Active Directory  : !FULL_PATH!
+echo Local .git Path   : !FULL_PATH!\.git
 if "!ORIGIN_URL!"=="" (
     echo Remote 'origin'   : ^(none - local/Baidu only^)
 ) else (
@@ -97,6 +173,9 @@ echo.
 echo [2/6] Branch Detection
 set "LOCAL_BRANCH="
 for /f "delims=" %%B in ('git branch --show-current 2^>nul') do set "LOCAL_BRANCH=%%B"
+if "!LOCAL_BRANCH!"=="" (
+    for /f "delims=" %%B in ('git symbolic-ref --short HEAD 2^>nul') do set "LOCAL_BRANCH=%%B"
+)
 if "!LOCAL_BRANCH!"=="" goto :ERR_DETACHED_HEAD
 
 set "TARGET_BRANCH=!LOCAL_BRANCH!"
@@ -106,6 +185,7 @@ echo.
 
 :: 5. Configure Independent Baidu Remote & Bare Repository
 echo [3/6] Baidu Netdisk Remote Configuration
+set "SKIP_PUSH=0"
 set "BAIDU_INPUT="
 if "!EXISTING_BAIDU!"=="" goto :PROMPT_NEW_BAIDU
 
@@ -126,21 +206,17 @@ if defined BAIDU_INPUT set "BAIDU_INPUT=!BAIDU_INPUT:"=!"
 if not defined BAIDU_INPUT set "BAIDU_INPUT=!DEFAULT_BAIDU_ROOT!"
 
 :PARSE_BAIDU_INPUT
-set "BAIDU_INPUT=!BAIDU_INPUT:/=\!"
-if "!BAIDU_INPUT:~-1!"=="\" if not "!BAIDU_INPUT:~1!"==":\" set "BAIDU_INPUT=!BAIDU_INPUT:~0,-1!"
+set "BAIDU_INPUT=!BAIDU_INPUT:\=/!"
+if "!BAIDU_INPUT:~-1!"=="/" if not "!BAIDU_INPUT:~1!"==":/" set "BAIDU_INPUT=!BAIDU_INPUT:~0,-1!"
 if /i "!BAIDU_INPUT:~-4!"==".git" (
-    set "BAIDU_REPO_GIT=!BAIDU_INPUT:\=/!"
+    set "BAIDU_REPO_GIT=!BAIDU_INPUT!"
 ) else (
-    if "!BAIDU_INPUT:~-1!"=="\" (
+    if "!BAIDU_INPUT:~-1!"=="/" (
         set "BAIDU_REPO_GIT=!BAIDU_INPUT!!TARGET_PROJ!.git"
     ) else (
-        set "BAIDU_REPO_GIT=!BAIDU_INPUT!\!TARGET_PROJ!.git"
+        set "BAIDU_REPO_GIT=!BAIDU_INPUT!/!TARGET_PROJ!.git"
     )
-    set "BAIDU_REPO_GIT=!BAIDU_REPO_GIT:\=/!"
 )
-
-:: Strip trailing slash from target URL if present
-if "!BAIDU_REPO_GIT:~-1!"=="/" set "BAIDU_REPO_GIT=!BAIDU_REPO_GIT:~0,-1!"
 
 :: Confirm URL update BEFORE creating any directory or bare repo
 if not "!EXISTING_BAIDU!"=="" (
@@ -171,7 +247,17 @@ for %%R in ("!BAIDU_REPO_WIN!") do (
     set "BAIDU_DRIVE=%%~dR"
     set "BAIDU_PARENT=%%~dpR"
 )
-if not exist "!BAIDU_DRIVE!\" goto :ERR_NO_DRIVE
+if not exist "!BAIDU_DRIVE!\" (
+    echo.
+    echo   [WARNING] Drive not accessible: !BAIDU_DRIVE!\
+    echo             CloudDrive2 may not be running or mounted yet.
+    set "LOCAL_ONLY=Y"
+    set /p "LOCAL_ONLY=Still stage and commit locally - skip push? [Y/N] [Default: Y]: "
+    if /i "!LOCAL_ONLY!"=="N" goto :ERR_NO_DRIVE
+    set "SKIP_PUSH=1"
+    goto :STEP_STAGE
+)
+
 if "!BAIDU_PARENT:~-1!"=="\" if not "!BAIDU_PARENT:~1!"==":\" set "BAIDU_PARENT=!BAIDU_PARENT:~0,-1!"
 
 if not exist "!BAIDU_PARENT!" (
@@ -231,34 +317,34 @@ if "!EXISTING_BAIDU!"=="" (
 )
 echo.
 
-:: 6. Check Working Tree and Optionally Stage & Commit
-echo [4/6] Working Tree Status
-set "HAS_CHANGES=0"
-for /f "delims=" %%S in ('git status --porcelain 2^>nul') do set "HAS_CHANGES=1"
-
-if "!HAS_CHANGES!"=="0" (
-    echo   [INFO] Working tree clean. Proceeding to push existing commits.
-    goto :STEP_CHECK_HEAD
-)
-
-echo ------------------ UNCOMMITTED CHANGES ------------------
-git status --short
-echo ---------------------------------------------------------
-if not "!ORIGIN_URL!"=="" (
-    echo   [NOTE] Commits made here stay on '!LOCAL_BRANCH!' and will also be
-    echo          included next time you run git-push.bat for GitHub.
-)
-set "DO_COMMIT=Y"
-set /p "DO_COMMIT=Stage and commit these changes now? [Y/N] [Default: Y]: "
-if /i "!DO_COMMIT!"=="N" (
-    echo   [INFO] Skipping commit. Only previously committed history will be pushed.
-    goto :STEP_CHECK_HEAD
-)
-
-echo.
-echo [5/6] Staging and Committing Changes...
+:STEP_STAGE
+:: 6. Stage All Changes Locally by Default
+echo [4/6] Staging Local Changes...
 git add -A :/
 if errorlevel 1 goto :ERR_ADD_FAIL
+
+echo ------------------ STAGED FILES ------------------
+git status --short
+echo --------------------------------------------------
+
+:: 7. Commit Staged Changes as a New Local Version
+echo.
+echo [5/6] Commit Changes...
+set "HAS_STAGED=0"
+for /f "delims=" %%S in ('git diff --cached --name-only 2^>nul') do set "HAS_STAGED=1"
+
+if "!HAS_STAGED!"=="0" (
+    echo   [INFO] No new staged changes to commit.
+    if "!SKIP_PUSH!"=="1" goto :FINISH_LOCAL_ONLY
+    git rev-parse --verify HEAD >nul 2>&1
+    if errorlevel 1 goto :ERR_NO_COMMITS
+    goto :STEP_PUSH
+)
+
+if not "!ORIGIN_URL!"=="" (
+    echo   [NOTE] This commit stays on '!LOCAL_BRANCH!' and will also be
+    echo          included next time you run git-push.bat for GitHub.
+)
 
 set "COMMIT_MSG="
 set /p "COMMIT_MSG=Enter commit message [Press ENTER for 'Update files']: "
@@ -267,18 +353,12 @@ if not defined COMMIT_MSG set "COMMIT_MSG=Update files"
 
 git commit -m "!COMMIT_MSG!"
 if errorlevel 1 goto :ERR_COMMIT_FAIL
-echo   [OK] Changes successfully committed.
-goto :STEP_PUSH
+echo   [OK] Committed new version locally: !COMMIT_MSG!
 
-:STEP_CHECK_HEAD
-echo.
-echo [5/6] Verifying Commit History...
-git rev-parse --verify HEAD >nul 2>&1
-if errorlevel 1 goto :ERR_NO_COMMITS
-echo   [OK] Local commits verified.
+if "!SKIP_PUSH!"=="1" goto :FINISH_LOCAL_ONLY
 
 :STEP_PUSH
-:: 7. Push to Baidu Remote WITHOUT -u (Preserves GitHub 'origin' upstream tracking!)
+:: 8. Push to Baidu Remote WITHOUT -u (Preserves GitHub 'origin' upstream tracking!)
 echo.
 echo [6/6] Pushing to !BAIDU_REMOTE_NAME!/!TARGET_BRANCH!...
 echo   Pushing: !LOCAL_BRANCH! -^> !BAIDU_REMOTE_NAME!/!TARGET_BRANCH! ^(without changing upstream^)
@@ -290,9 +370,10 @@ for /f "delims=" %%T in ('git rev-parse --abbrev-ref --symbolic-full-name "@{u}"
 
 echo.
 echo ======================================================
-echo [SUCCESS] Repository pushed to Baidu Netdisk bare repo!
+echo [SUCCESS] Committed locally and pushed to Baidu repo!
+echo   Local Repo (.git) : !FULL_PATH!\.git
 echo   Local Branch      : !LOCAL_BRANCH!
-echo   Baidu Remote      : !BAIDU_REMOTE_NAME!/!TARGET_BRANCH! ^(!BAIDU_REPO_GIT!^)
+echo   Baidu Bare Repo   : !BAIDU_REMOTE_NAME!/!TARGET_BRANCH! ^(!BAIDU_REPO_GIT!^)
 if "!ORIGIN_URL!"=="" (
     echo   GitHub 'origin'   : ^(none^)
 ) else (
@@ -304,8 +385,19 @@ if "!UPSTREAM_AFTER!"=="" (
     echo   Upstream Tracking : !UPSTREAM_AFTER!
 )
 echo.
+echo [NOTE] The Baidu folder above is a BARE repo ^(HEAD, objects, refs^),
+echo        so it does NOT contain a nested .git folder.
 echo [IMPORTANT] Open CloudDrive2 and wait until the upload queue
 echo             reaches 0 before shutting down or switching PCs!
+echo ======================================================
+goto :FINISH
+
+:FINISH_LOCAL_ONLY
+echo.
+echo ======================================================
+echo [LOCAL DONE] Changes committed locally in !FULL_PATH!\.git
+echo   Push to '!BAIDU_REMOTE_NAME!' was skipped because !BAIDU_DRIVE!\ was offline.
+echo   Start CloudDrive2 and run this script again to push.
 echo ======================================================
 goto :FINISH
 
@@ -323,12 +415,20 @@ goto :SCRIPT_FAIL
 echo [ERROR] Failed to access directory: !FULL_PATH!
 goto :SCRIPT_FAIL
 
+:ERR_DRIVE_ROOT
+echo [ERROR] Refusing to initialize a Git repo directly on a drive root: !FULL_PATH!
+goto :SCRIPT_FAIL
+
+:ERR_USER_CANCEL
+echo [INFO] Cancelled by user.
+goto :FINISH
+
 :ERR_NOT_GIT
-echo [ERROR] The directory is not a valid Git repository: !FULL_PATH!
+echo [ERROR] The directory is not a Git repository: !FULL_PATH!
 goto :SCRIPT_FAIL
 
 :ERR_INIT_FAIL
-echo [ERROR] Failed to initialize local Git repository.
+echo [ERROR] Failed to initialize .git inside: !FULL_PATH!
 goto :SCRIPT_FAIL
 
 :ERR_DETACHED_HEAD
@@ -366,7 +466,9 @@ goto :SCRIPT_FAIL
 
 :ERR_COMMIT_FAIL
 echo [ERROR] Git commit failed!
-echo If this is a new computer, make sure user.name and user.email are configured.
+echo If this is a new computer, make sure user.name and user.email are configured:
+echo   git config --global user.name "Your Name"
+echo   git config --global user.email "you@example.com"
 goto :SCRIPT_FAIL
 
 :ERR_NO_COMMITS
